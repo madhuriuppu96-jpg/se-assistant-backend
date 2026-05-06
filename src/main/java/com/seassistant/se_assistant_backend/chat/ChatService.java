@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.seassistant.se_assistant_backend.mcp.McpClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -11,6 +12,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import java.util.List;
 import java.util.Map;
@@ -21,18 +23,24 @@ import java.util.Map;
 public class ChatService {
 
     private final WebClient anthropicWebClient;
+    private final McpClient mcpClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Value("${anthropic.model}")
     private String model;
 
+    // Agents that have access to MCP tools
+    private static final java.util.Set<String> TOOL_ENABLED_AGENTS = java.util.Set.of("pr-assistant");
+
     // System prompts for each agent
-    // These are cached on the Anthropic side since they never change
     private static final Map<String, String> SYSTEM_PROMPTS = Map.of(
         "pr-assistant",
             """
             You are an expert software engineering assistant. You help with anything related to pull requests and code quality.
             Read the user's request carefully and determine what they need, then respond accordingly:
+
+            If the user provides a GitHub PR URL, ALWAYS use the get_pr_details tool first to fetch the PR contents
+            before reviewing or analysing it. Do not ask the user to paste the code — fetch it yourself.
 
             If they want a CODE REVIEW:
             - Identify bugs, security vulnerabilities, and performance issues
@@ -87,15 +95,7 @@ public class ChatService {
     );
 
     /**
-     * Streams a response from Claude via the Bedrock gateway.
-     * Returns a Flux<String> — each item is one token as it arrives.
-     *
-     * Bedrock streaming uses a binary AWS event stream format.
-     * Each frame is: 4-byte total length | 4-byte headers length | 4-byte CRC |
-     *                headers bytes | payload bytes | 4-byte message CRC
-     * The payload is a JSON object like:
-     *   {"bytes":"<base64-encoded-anthropic-event-json>"}
-     * We base64-decode the bytes field to get the normal Anthropic SSE JSON.
+     * Entry point — routes to tool-use loop for pr-assistant, simple call for others.
      */
     public Flux<String> streamResponse(String agentId, ChatRequest request) {
         String systemPrompt = SYSTEM_PROMPTS.getOrDefault(agentId,
@@ -108,14 +108,127 @@ public class ChatService {
                 request.getFileName()
         );
 
-        ObjectNode requestBody = buildRequestBody(systemPrompt, messages);
-
         log.info("Sending request to Claude (Bedrock) for agent: {}", agentId);
 
-        // Use /invoke (non-streaming) and collect the full response.
-        // Bedrock's binary event stream format requires careful frame boundary
-        // handling that doesn't map cleanly onto WebClient's byte[] chunks.
-        // We get the full response then emit it as a single Flux item.
+        boolean useTools = TOOL_ENABLED_AGENTS.contains(agentId)
+                           && !mcpClient.getCachedTools().isEmpty();
+
+        if (useTools) {
+            return callClaudeWithToolLoop(systemPrompt, messages)
+                    .onErrorResume(WebClientResponseException.class, ex -> {
+                        log.error("Bedrock API error: status={}, body={}", ex.getStatusCode(), ex.getResponseBodyAsString());
+                        return Flux.just(resolveAnthropicError(ex));
+                    })
+                    .onErrorResume(Exception.class, ex -> {
+                        log.error("Unexpected error calling Claude: {}", ex.getMessage());
+                        return Flux.just("Sorry, something went wrong on our end. Please try again.");
+                    });
+        } else {
+            return callClaude(buildRequestBody(systemPrompt, messages, false))
+                    .onErrorResume(WebClientResponseException.class, ex -> {
+                        log.error("Bedrock API error: status={}, body={}", ex.getStatusCode(), ex.getResponseBodyAsString());
+                        return Flux.just(resolveAnthropicError(ex));
+                    })
+                    .onErrorResume(Exception.class, ex -> {
+                        log.error("Unexpected error calling Claude: {}", ex.getMessage());
+                        return Flux.just("Sorry, something went wrong on our end. Please try again.");
+                    });
+        }
+    }
+
+    /**
+     * Tool-use loop for agents that have MCP tools available.
+     *
+     * Flow:
+     *   1. Call Claude with tools array
+     *   2. If stop_reason == "tool_use" → execute each tool via MCP → append results to messages
+     *   3. Call Claude again with the tool results
+     *   4. Repeat until stop_reason == "end_turn" (Claude gives a final text response)
+     *
+     * We cap at 5 iterations to avoid infinite loops.
+     */
+    private Flux<String> callClaudeWithToolLoop(String systemPrompt, ArrayNode messages) {
+        return Mono.fromCallable(() -> {
+            int maxIterations = 5;
+
+            for (int i = 0; i < maxIterations; i++) {
+                log.info("Tool-use loop iteration {}", i + 1);
+
+                ObjectNode requestBody = buildRequestBody(systemPrompt, messages, true);
+                String responseBody = anthropicWebClient
+                        .post()
+                        .uri("/model/" + model + "/invoke")
+                        .bodyValue(requestBody.toString())
+                        .retrieve()
+                        .bodyToMono(String.class)
+                        .block();
+
+                JsonNode root = objectMapper.readTree(responseBody);
+                String stopReason = root.path("stop_reason").asText();
+                JsonNode contentArray = root.path("content");
+
+                log.info("Claude stop_reason: {}", stopReason);
+
+                if ("tool_use".equals(stopReason)) {
+                    // Claude wants to use a tool
+                    // 1. Append Claude's response (with tool_use blocks) to messages as "assistant"
+                    ObjectNode assistantMessage = objectMapper.createObjectNode();
+                    assistantMessage.put("role", "assistant");
+                    assistantMessage.set("content", contentArray);
+                    messages.add(assistantMessage);
+
+                    // 2. Execute each tool_use block and collect results
+                    ArrayNode toolResultsContent = objectMapper.createArrayNode();
+
+                    for (JsonNode block : contentArray) {
+                        if ("tool_use".equals(block.path("type").asText())) {
+                            String toolName = block.path("name").asText();
+                            String toolUseId = block.path("id").asText();
+                            JsonNode toolInput = block.path("input");
+
+                            log.info("Executing tool: {} (id={})", toolName, toolUseId);
+                            String toolResult = mcpClient.callTool(toolName, toolInput);
+
+                            // Build tool_result block
+                            ObjectNode resultBlock = objectMapper.createObjectNode();
+                            resultBlock.put("type", "tool_result");
+                            resultBlock.put("tool_use_id", toolUseId);
+                            resultBlock.put("content", toolResult);
+                            toolResultsContent.add(resultBlock);
+                        }
+                    }
+
+                    // 3. Append tool results as a "user" message (Anthropic's required format)
+                    ObjectNode toolResultMessage = objectMapper.createObjectNode();
+                    toolResultMessage.put("role", "user");
+                    toolResultMessage.set("content", toolResultsContent);
+                    messages.add(toolResultMessage);
+
+                    // Loop again — Claude will now read the tool results and give a final answer
+
+                } else {
+                    // stop_reason == "end_turn" — Claude gave a final text response
+                    StringBuilder sb = new StringBuilder();
+                    for (JsonNode block : contentArray) {
+                        if ("text".equals(block.path("type").asText())) {
+                            sb.append(block.path("text").asText());
+                        }
+                    }
+                    String text = sb.toString();
+                    log.info("Claude final response length: {} chars", text.length());
+                    return text.isEmpty() ? "No response generated." : text;
+                }
+            }
+
+            return "Error: Too many tool-use iterations. Please try again.";
+        }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+          .flatMapMany(Flux::just);
+    }
+
+    /**
+     * Simple single-shot Claude call (no tool loop).
+     */
+    private Flux<String> callClaude(ObjectNode requestBody) {
         return anthropicWebClient
                 .post()
                 .uri("/model/" + model + "/invoke")
@@ -125,7 +238,6 @@ public class ChatService {
                 .flatMapMany(body -> {
                     try {
                         JsonNode root = objectMapper.readTree(body);
-                        // Bedrock response: {"content":[{"type":"text","text":"..."}], ...}
                         JsonNode contentArray = root.path("content");
                         StringBuilder sb = new StringBuilder();
                         for (JsonNode block : contentArray) {
@@ -139,70 +251,12 @@ public class ChatService {
                         log.error("Failed to parse Bedrock response: {}", e.getMessage());
                     }
                     return Flux.empty();
-                })
-                .onErrorResume(WebClientResponseException.class, ex -> {
-                    log.error("Bedrock API error: status={}, body={}", ex.getStatusCode(), ex.getResponseBodyAsString());
-                    return Flux.just(resolveAnthropicError(ex));
-                })
-                .onErrorResume(Exception.class, ex -> {
-                    log.error("Unexpected error calling Claude: {}", ex.getMessage());
-                    return Flux.just("Sorry, something went wrong on our end. Please try again.");
                 });
     }
 
     /**
-     * Parses a raw Bedrock binary event stream frame and extracts the text delta.
-     *
-     * Frame layout:
-     *   [0-3]   total length (4 bytes, big-endian int)
-     *   [4-7]   headers length (4 bytes, big-endian int)
-     *   [8-11]  prelude CRC (4 bytes)
-     *   [12 .. 12+headersLen-1]  headers
-     *   [12+headersLen .. totalLen-5]  payload (JSON)
-     *   [totalLen-4 .. totalLen-1]  message CRC
-     *
-     * Payload JSON looks like: {"bytes":"<base64>"}
-     * The base64 decodes to the normal Anthropic streaming event JSON.
-     */
-    private Flux<String> extractTextFromBedrockFrame(byte[] frame) {
-        try {
-            if (frame.length < 12) return Flux.empty();
-
-            // Parse frame header to find payload boundaries
-            int totalLen   = java.nio.ByteBuffer.wrap(frame, 0, 4).getInt();
-            int headersLen = java.nio.ByteBuffer.wrap(frame, 4, 4).getInt();
-            int payloadStart = 12 + headersLen;
-            int payloadEnd   = totalLen - 4;  // last 4 bytes are message CRC
-
-            if (payloadStart >= payloadEnd || payloadEnd > frame.length) return Flux.empty();
-
-            String payloadJson = new String(frame, payloadStart, payloadEnd - payloadStart);
-            JsonNode payloadNode = objectMapper.readTree(payloadJson);
-
-            // Payload has a "bytes" field containing base64-encoded Anthropic event JSON
-            String b64 = payloadNode.path("bytes").asText();
-            if (b64.isEmpty()) return Flux.empty();
-
-            byte[] decoded = java.util.Base64.getDecoder().decode(b64);
-            JsonNode event = objectMapper.readTree(decoded);
-
-            String type = event.path("type").asText();
-            if ("content_block_delta".equals(type)) {
-                String deltaType = event.path("delta").path("type").asText();
-                if ("text_delta".equals(deltaType)) {
-                    String text = event.path("delta").path("text").asText();
-                    if (!text.isEmpty()) return Flux.just(text);
-                }
-            }
-        } catch (Exception e) {
-            log.debug("Could not parse Bedrock frame ({} bytes): {}", frame.length, e.getMessage());
-        }
-        return Flux.empty();
-    }
-
-    /**
      * Builds the messages array.
-     * - Applies cache_control to all messages except the last (max 4 breakpoints)
+     * - Applies cache_control to the last 3 history messages
      * - If a file is attached, prepends its content to the user's message
      */
     private ArrayNode buildMessages(List<ChatMessage> history,
@@ -211,8 +265,6 @@ public class ChatService {
                                     String fileName) {
         ArrayNode messages = objectMapper.createArrayNode();
 
-        // Add conversation history with cache breakpoints
-        // We cache up to 3 history messages (leaving 1 breakpoint for system prompt)
         int historySize = history != null ? history.size() : 0;
         int cacheableCount = Math.min(historySize, 3);
 
@@ -222,10 +274,8 @@ public class ChatService {
                 ObjectNode messageNode = objectMapper.createObjectNode();
                 messageNode.put("role", msg.getRole());
 
-                // Apply cache_control to the last `cacheableCount` history messages
                 boolean shouldCache = i >= (historySize - cacheableCount);
                 if (shouldCache) {
-                    // Use array content format to attach cache_control
                     ArrayNode contentArray = objectMapper.createArrayNode();
                     ObjectNode contentItem = objectMapper.createObjectNode();
                     contentItem.put("type", "text");
@@ -242,8 +292,6 @@ public class ChatService {
             }
         }
 
-        // Build the new user message
-        // If a file is attached, prepend its content before the user's question
         String userContent = newMessage;
         if (fileContent != null && !fileContent.isBlank()) {
             userContent = String.format("""
@@ -266,18 +314,14 @@ public class ChatService {
     }
 
     /**
-     * Builds the full Anthropic API request body with:
-     * - model
-     * - system prompt (with cache_control — this is always the same, so it's a cache hit after first request)
-     * - messages
-     * - stream: true
+     * Builds the Bedrock request body.
+     *
+     * @param includeTools  if true, attaches the MCP tool definitions so Claude can use them
      */
-    private ObjectNode buildRequestBody(String systemPrompt, ArrayNode messages) {
+    private ObjectNode buildRequestBody(String systemPrompt, ArrayNode messages, boolean includeTools) {
         ObjectNode body = objectMapper.createObjectNode();
-        // Bedrock uses anthropic_version instead of model (model goes in the URL)
         body.put("anthropic_version", "bedrock-2023-05-31");
         body.put("max_tokens", 4096);
-        // No "stream: true" — streaming is controlled by the /invoke-with-response-stream endpoint
 
         // System prompt
         ArrayNode systemArray = objectMapper.createArrayNode();
@@ -288,11 +332,17 @@ public class ChatService {
         body.set("system", systemArray);
 
         body.set("messages", messages);
+
+        // Attach tool definitions so Claude knows what tools are available
+        if (includeTools) {
+            body.set("tools", mcpClient.getCachedTools());
+        }
+
         return body;
     }
 
     /**
-     * Maps Anthropic HTTP error codes to user-friendly messages.
+     * Maps Bedrock HTTP error codes to user-friendly messages.
      */
     private String resolveAnthropicError(WebClientResponseException ex) {
         return switch (ex.getStatusCode().value()) {
