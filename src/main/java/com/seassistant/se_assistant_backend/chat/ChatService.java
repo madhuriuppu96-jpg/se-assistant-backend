@@ -4,18 +4,25 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.seassistant.se_assistant_backend.config.BedrockStreamParser;
+import com.seassistant.se_assistant_backend.knowledge.KnowledgeService;
 import com.seassistant.se_assistant_backend.mcp.McpClient;
+import com.seassistant.se_assistant_backend.session.ChatSession;
+import com.seassistant.se_assistant_backend.session.SessionRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @Slf4j
 @Service
@@ -24,15 +31,15 @@ public class ChatService {
 
     private final WebClient anthropicWebClient;
     private final McpClient mcpClient;
+    private final KnowledgeService knowledgeService;
+    private final SessionRepository sessionRepository;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Value("${anthropic.model}")
     private String model;
 
-    // Agents that have access to MCP tools
     private static final java.util.Set<String> TOOL_ENABLED_AGENTS = java.util.Set.of("pr-assistant");
 
-    // System prompts for each agent
     private static final Map<String, String> SYSTEM_PROMPTS = Map.of(
         "pr-assistant",
             """
@@ -95,26 +102,72 @@ public class ChatService {
     );
 
     /**
-     * Entry point — routes to tool-use loop for pr-assistant, simple call for others.
+     * Creates a new session and returns its ID.
+     */
+    public String createSession(String agentId, String userName) {
+        ChatSession session = new ChatSession(agentId, userName);
+        session = sessionRepository.save(session);
+        log.info("Created session: {} for agent: {}, user: {}", session.getId(), agentId, userName);
+        return session.getId().toString();
+    }
+
+    /**
+     * Entry point — loads session from DB, appends user message, calls Claude, saves back.
      */
     public Flux<String> streamResponse(String agentId, ChatRequest request) {
         String systemPrompt = SYSTEM_PROMPTS.getOrDefault(agentId,
                 "You are a helpful software engineering assistant.");
 
-        ArrayNode messages = buildMessages(
-                request.getConversationHistory(),
-                request.getMessage(),
-                request.getFileContent(),
-                request.getFileName()
-        );
+        if ("ask-anything".equals(agentId)) {
+            List<String> relevantChunks = knowledgeService.retrieveRelevantChunks(request.getMessage(), 5);
+            if (!relevantChunks.isEmpty()) {
+                String context = String.join("\n\n---\n\n", relevantChunks);
+                systemPrompt = systemPrompt + "\n\nUse the following documents from the knowledge base to answer the user's question. " +
+                        "If the answer is found in these documents, cite the relevant parts. " +
+                        "If the documents don't contain relevant information, say so and answer from your general knowledge.\n\n" +
+                        "KNOWLEDGE BASE CONTEXT:\n" + context;
+            }
+        }
 
-        log.info("Sending request to Claude (Bedrock) for agent: {}", agentId);
+        // Load session from DB
+        ChatSession session = sessionRepository.findById(UUID.fromString(request.getSessionId()))
+                .orElseThrow(() -> new RuntimeException("Session not found: " + request.getSessionId()));
+
+        // Parse existing messages from session
+        ArrayNode messages;
+        try {
+            messages = (ArrayNode) objectMapper.readTree(session.getMessages());
+        } catch (Exception e) {
+            log.error("Failed to parse session messages: {}", e.getMessage());
+            messages = objectMapper.createArrayNode();
+        }
+
+        // Build and append the new user message
+        String userContent = request.getMessage();
+        if (request.getFileContent() != null && !request.getFileContent().isBlank()) {
+            userContent = String.format("""
+                I have attached a file called `%s`. Here is its content:
+
+                ```
+                %s
+                ```
+
+                %s
+                """, request.getFileName() != null ? request.getFileName() : "file",
+                request.getFileContent(), request.getMessage());
+        }
+        ObjectNode newUserMessage = objectMapper.createObjectNode();
+        newUserMessage.put("role", "user");
+        newUserMessage.put("content", userContent);
+        messages.add(newUserMessage);
+
+        log.info("Sending request to Claude (Bedrock) for agent: {}, session: {}", agentId, request.getSessionId());
 
         boolean useTools = TOOL_ENABLED_AGENTS.contains(agentId)
                            && !mcpClient.getCachedTools().isEmpty();
 
         if (useTools) {
-            return callClaudeWithToolLoop(systemPrompt, messages)
+            return callClaudeWithToolLoop(systemPrompt, messages, session)
                     .onErrorResume(WebClientResponseException.class, ex -> {
                         log.error("Bedrock API error: status={}, body={}", ex.getStatusCode(), ex.getResponseBodyAsString());
                         return Flux.just(resolveAnthropicError(ex));
@@ -124,7 +177,7 @@ public class ChatService {
                         return Flux.just("Sorry, something went wrong on our end. Please try again.");
                     });
         } else {
-            return callClaude(buildRequestBody(systemPrompt, messages, false))
+            return callClaudeStreaming(systemPrompt, messages, session)
                     .onErrorResume(WebClientResponseException.class, ex -> {
                         log.error("Bedrock API error: status={}, body={}", ex.getStatusCode(), ex.getResponseBodyAsString());
                         return Flux.just(resolveAnthropicError(ex));
@@ -137,17 +190,40 @@ public class ChatService {
     }
 
     /**
-     * Tool-use loop for agents that have MCP tools available.
-     *
-     * Flow:
-     *   1. Call Claude with tools array
-     *   2. If stop_reason == "tool_use" → execute each tool via MCP → append results to messages
-     *   3. Call Claude again with the tool results
-     *   4. Repeat until stop_reason == "end_turn" (Claude gives a final text response)
-     *
-     * We cap at 5 iterations to avoid infinite loops.
+     * Streaming Claude call — streams text deltas to frontend, then saves full response to session.
      */
-    private Flux<String> callClaudeWithToolLoop(String systemPrompt, ArrayNode messages) {
+    private Flux<String> callClaudeStreaming(String systemPrompt, ArrayNode messages, ChatSession session) {
+        ObjectNode requestBody = buildRequestBody(systemPrompt, messages, false);
+        Flux<DataBuffer> rawStream = anthropicWebClient
+                .post()
+                .uri("/model/" + model + "/invoke-with-response-stream")
+                .bodyValue(requestBody.toString())
+                .retrieve()
+                .bodyToFlux(DataBuffer.class);
+
+        StringBuilder fullResponse = new StringBuilder();
+        ArrayNode messagesRef = messages;
+
+        return BedrockStreamParser.parseStream(rawStream)
+                .doOnNext(fullResponse::append)
+                .doOnComplete(() -> {
+                    // Save assistant response to session
+                    ObjectNode assistantMessage = objectMapper.createObjectNode();
+                    assistantMessage.put("role", "assistant");
+                    assistantMessage.put("content", fullResponse.toString());
+                    messagesRef.add(assistantMessage);
+                    session.setMessages(messagesRef.toString());
+                    sessionRepository.save(session);
+                    log.info("Saved session {} with {} messages", session.getId(), messagesRef.size());
+                });
+    }
+
+    private record ToolLoopResult(String text, ArrayNode messages) {}
+
+    /**
+     * Tool-use loop — uses sync /invoke to detect tool calls, saves full context to session.
+     */
+    private Flux<String> callClaudeWithToolLoop(String systemPrompt, ArrayNode messages, ChatSession session) {
         return Mono.fromCallable(() -> {
             int maxIterations = 5;
 
@@ -170,14 +246,11 @@ public class ChatService {
                 log.info("Claude stop_reason: {}", stopReason);
 
                 if ("tool_use".equals(stopReason)) {
-                    // Claude wants to use a tool
-                    // 1. Append Claude's response (with tool_use blocks) to messages as "assistant"
                     ObjectNode assistantMessage = objectMapper.createObjectNode();
                     assistantMessage.put("role", "assistant");
                     assistantMessage.set("content", contentArray);
                     messages.add(assistantMessage);
 
-                    // 2. Execute each tool_use block and collect results
                     ArrayNode toolResultsContent = objectMapper.createArrayNode();
 
                     for (JsonNode block : contentArray) {
@@ -189,7 +262,6 @@ public class ChatService {
                             log.info("Executing tool: {} (id={})", toolName, toolUseId);
                             String toolResult = mcpClient.callTool(toolName, toolInput);
 
-                            // Build tool_result block
                             ObjectNode resultBlock = objectMapper.createObjectNode();
                             resultBlock.put("type", "tool_result");
                             resultBlock.put("tool_use_id", toolUseId);
@@ -198,16 +270,17 @@ public class ChatService {
                         }
                     }
 
-                    // 3. Append tool results as a "user" message (Anthropic's required format)
                     ObjectNode toolResultMessage = objectMapper.createObjectNode();
                     toolResultMessage.put("role", "user");
                     toolResultMessage.set("content", toolResultsContent);
                     messages.add(toolResultMessage);
 
-                    // Loop again — Claude will now read the tool results and give a final answer
-
                 } else {
-                    // stop_reason == "end_turn" — Claude gave a final text response
+                    ObjectNode assistantMessage = objectMapper.createObjectNode();
+                    assistantMessage.put("role", "assistant");
+                    assistantMessage.set("content", contentArray);
+                    messages.add(assistantMessage);
+
                     StringBuilder sb = new StringBuilder();
                     for (JsonNode block : contentArray) {
                         if ("text".equals(block.path("type").asText())) {
@@ -216,114 +289,38 @@ public class ChatService {
                     }
                     String text = sb.toString();
                     log.info("Claude final response length: {} chars", text.length());
-                    return text.isEmpty() ? "No response generated." : text;
+                    return new ToolLoopResult(
+                            text.isEmpty() ? "No response generated." : text,
+                            messages
+                    );
                 }
             }
 
-            return "Error: Too many tool-use iterations. Please try again.";
+            return new ToolLoopResult("Error: Too many tool-use iterations. Please try again.", messages);
         }).subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-          .flatMapMany(Flux::just);
+          .doOnNext(result -> {
+              // Save full messages (including tool exchanges) to session
+              session.setMessages(result.messages().toString());
+              sessionRepository.save(session);
+              log.info("Saved session {} with {} messages", session.getId(), result.messages().size());
+          })
+          .flatMapMany(result -> {
+              String finalText = result.text();
+              if (finalText.length() <= 100) return Flux.just(finalText);
+              List<String> chunks = new ArrayList<>();
+              for (int i = 0; i < finalText.length(); i += 80) {
+                  chunks.add(finalText.substring(i, Math.min(i + 80, finalText.length())));
+              }
+              return Flux.fromIterable(chunks)
+                      .delayElements(java.time.Duration.ofMillis(15));
+          });
     }
 
-    /**
-     * Simple single-shot Claude call (no tool loop).
-     */
-    private Flux<String> callClaude(ObjectNode requestBody) {
-        return anthropicWebClient
-                .post()
-                .uri("/model/" + model + "/invoke")
-                .bodyValue(requestBody.toString())
-                .retrieve()
-                .bodyToMono(String.class)
-                .flatMapMany(body -> {
-                    try {
-                        JsonNode root = objectMapper.readTree(body);
-                        JsonNode contentArray = root.path("content");
-                        StringBuilder sb = new StringBuilder();
-                        for (JsonNode block : contentArray) {
-                            if ("text".equals(block.path("type").asText())) {
-                                sb.append(block.path("text").asText());
-                            }
-                        }
-                        String text = sb.toString();
-                        if (!text.isEmpty()) return Flux.just(text);
-                    } catch (Exception e) {
-                        log.error("Failed to parse Bedrock response: {}", e.getMessage());
-                    }
-                    return Flux.empty();
-                });
-    }
-
-    /**
-     * Builds the messages array.
-     * - Applies cache_control to the last 3 history messages
-     * - If a file is attached, prepends its content to the user's message
-     */
-    private ArrayNode buildMessages(List<ChatMessage> history,
-                                    String newMessage,
-                                    String fileContent,
-                                    String fileName) {
-        ArrayNode messages = objectMapper.createArrayNode();
-
-        int historySize = history != null ? history.size() : 0;
-        int cacheableCount = Math.min(historySize, 3);
-
-        if (history != null) {
-            for (int i = 0; i < history.size(); i++) {
-                ChatMessage msg = history.get(i);
-                ObjectNode messageNode = objectMapper.createObjectNode();
-                messageNode.put("role", msg.getRole());
-
-                boolean shouldCache = i >= (historySize - cacheableCount);
-                if (shouldCache) {
-                    ArrayNode contentArray = objectMapper.createArrayNode();
-                    ObjectNode contentItem = objectMapper.createObjectNode();
-                    contentItem.put("type", "text");
-                    contentItem.put("text", msg.getContent());
-                    ObjectNode cacheControl = objectMapper.createObjectNode();
-                    cacheControl.put("type", "ephemeral");
-                    contentItem.set("cache_control", cacheControl);
-                    contentArray.add(contentItem);
-                    messageNode.set("content", contentArray);
-                } else {
-                    messageNode.put("content", msg.getContent());
-                }
-                messages.add(messageNode);
-            }
-        }
-
-        String userContent = newMessage;
-        if (fileContent != null && !fileContent.isBlank()) {
-            userContent = String.format("""
-                I have attached a file called `%s`. Here is its content:
-
-                ```
-                %s
-                ```
-
-                %s
-                """, fileName != null ? fileName : "file", fileContent, newMessage);
-        }
-
-        ObjectNode newUserMessage = objectMapper.createObjectNode();
-        newUserMessage.put("role", "user");
-        newUserMessage.put("content", userContent);
-        messages.add(newUserMessage);
-
-        return messages;
-    }
-
-    /**
-     * Builds the Bedrock request body.
-     *
-     * @param includeTools  if true, attaches the MCP tool definitions so Claude can use them
-     */
     private ObjectNode buildRequestBody(String systemPrompt, ArrayNode messages, boolean includeTools) {
         ObjectNode body = objectMapper.createObjectNode();
         body.put("anthropic_version", "bedrock-2023-05-31");
         body.put("max_tokens", 4096);
 
-        // System prompt
         ArrayNode systemArray = objectMapper.createArrayNode();
         ObjectNode systemContent = objectMapper.createObjectNode();
         systemContent.put("type", "text");
@@ -333,7 +330,6 @@ public class ChatService {
 
         body.set("messages", messages);
 
-        // Attach tool definitions so Claude knows what tools are available
         if (includeTools) {
             body.set("tools", mcpClient.getCachedTools());
         }
@@ -341,9 +337,6 @@ public class ChatService {
         return body;
     }
 
-    /**
-     * Maps Bedrock HTTP error codes to user-friendly messages.
-     */
     private String resolveAnthropicError(WebClientResponseException ex) {
         return switch (ex.getStatusCode().value()) {
             case 401 -> "ERROR: Invalid API key. Please check your Anthropic API key configuration.";

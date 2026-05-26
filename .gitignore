@@ -37,3 +37,12 @@ build/
 *.env
 application-local.properties
 application-secrets.properties
+
+### ONNX model files (downloaded at runtime) ###
+models/
+
+### Uploaded files ###
+uploads/
+
+### macOS ###
+.DS_Store
