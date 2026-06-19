@@ -2,6 +2,8 @@
 
 An AI-powered Software Engineering Assistant backend built with Spring Boot (WebFlux), PostgreSQL (pgvector), and Claude (via AWS Bedrock).
 
+**Full project architecture:** [SE Assistant — Project Architecture](https://docs.google.com/document/d/1fcqk6WvhjLk0u9hyQHfpvNVkdXVteuUqee2UrpoVUfg/edit)
+
 ## Architecture
 
 ```
